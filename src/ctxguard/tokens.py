@@ -91,6 +91,8 @@ def simulate_loop_costs(tokens_per_turn: int, turns: int = 20) -> list[LoopCostP
     for model, window, price_per_1m in MODEL_PROFILES:
         pct = round((tokens_per_turn / window) * 100, 2) if window else 0.0
         usd = round((total_tokens / 1_000_000) * price_per_1m, 4)
+        # Approximate prompt caching: turn 1 at 100% rate, remaining turns at 10% cached read rate.
+        cached_usd = round(((tokens_per_turn + tokens_per_turn * (safe_turns - 1) * 0.10) / 1_000_000) * price_per_1m, 4)
         projections.append(
             LoopCostProjection(
                 model=model,
@@ -100,6 +102,7 @@ def simulate_loop_costs(tokens_per_turn: int, turns: int = 20) -> list[LoopCostP
                 overhead_pct_of_window=pct,
                 total_overhead_tokens=total_tokens,
                 projected_overhead_usd=usd,
+                cached_overhead_usd=cached_usd,
             )
         )
     return projections

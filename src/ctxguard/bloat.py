@@ -56,6 +56,7 @@ def analyze_bloat(
                     source_file=tool.source_file,
                     subject=subject,
                     remediation="Run `ctxguard compact` to trim verbose prose/examples or move detailed guidance into lazy-loaded resources.",
+                    line=tool.line,
                 )
             )
 
@@ -74,6 +75,7 @@ def analyze_bloat(
                     source_file=instr.path,
                     subject=instr.path,
                     remediation="Split task-specific workflows out of always-loaded instructions into on-demand skills.",
+                    line=instr.line,
                 )
             )
 
@@ -132,6 +134,7 @@ def analyze_bloat(
                     source_file=tool.source_file,
                     subject=tool.name,
                     remediation="Namespace tool names per server (e.g., `github_search` vs `jira_search`) to prevent tool shadowing.",
+                    line=tool.line,
                 )
             )
         else:
@@ -162,6 +165,7 @@ def analyze_bloat(
                         source_file=t2.source_file,
                         subject=f"{t1.name} <> {t2.name}",
                         remediation="Clarify distinct trigger conditions or consolidate redundant tools.",
+                        line=t2.line,
                     )
                 )
 

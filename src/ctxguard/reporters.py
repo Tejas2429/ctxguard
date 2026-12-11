@@ -67,12 +67,12 @@ def render_terminal(report: AuditReport, *, color: bool = True, top_n: int = 8) 
     if report.cost_projections:
         lines.append("")
         lines.append(_c(f"2. Multi-Turn Overhead Projection ({report.cost_projections[0].turns} turns)", "cyan", color))
-        lines.append("  Model              Window%     Visual                   Total Tokens    Est. Cost")
+        lines.append("  Model              Window%     Visual                   Total Tokens    Est. Cost   Cached")
         for proj in report.cost_projections:
             lines.append(
                 f"  {proj.model:<18s} {proj.overhead_pct_of_window:>5.2f}%  "
                 f"[{_bar(proj.overhead_pct_of_window * 2)}]  "
-                f"{proj.total_overhead_tokens:>10,}     ${proj.projected_overhead_usd:>7.4f}"
+                f"{proj.total_overhead_tokens:>10,}     ${proj.projected_overhead_usd:>7.4f}  ${proj.cached_overhead_usd:>6.4f}"
             )
 
     if report.tool_stats:
@@ -92,15 +92,17 @@ def render_terminal(report: AuditReport, *, color: bool = True, top_n: int = 8) 
     lines.append("")
     counts = report.count_by_severity()
     summary_line = ", ".join(f"{k}={v}" for k, v in counts.items() if v > 0) or "none"
-    lines.append(_c(f"4. Findings ({len(report.findings)} total: {summary_line})", "cyan", color))
+    sup_note = f", suppressed={report.suppressed_count}" if report.suppressed_count else ""
+    lines.append(_c(f"4. Findings ({len(report.findings)} total: {summary_line}{sup_note})", "cyan", color))
 
     if not report.findings:
         lines.append(_c("  PASS: No security, supply-chain, or bloat findings detected.", "green", color))
     else:
         ordered = sorted(report.findings, key=lambda f: f.severity.rank, reverse=True)
         for finding in ordered:
+            loc = f"{finding.source_file}:{finding.line}" if finding.line > 1 else finding.source_file
             lines.append(f"  {_sev_badge(finding.severity, color)} {finding.rule_id} — {finding.title}")
-            lines.append(f"             Subject : {finding.subject} ({finding.source_file})")
+            lines.append(f"             Subject : {finding.subject} ({loc})")
             lines.append(f"             Detail  : {finding.message}")
             lines.append(f"             Fix     : {finding.remediation}")
 
@@ -126,6 +128,7 @@ def render_json(report: AuditReport) -> str:
             "total_instruction_tokens": report.total_instruction_tokens,
             "total_context_tokens": report.total_context_tokens,
             "findings_by_severity": report.count_by_severity(),
+            "suppressed_count": report.suppressed_count,
         },
         "scanned_files": report.scanned_files,
         "cost_projections": [asdict(p) for p in report.cost_projections],
@@ -145,6 +148,7 @@ def render_json(report: AuditReport) -> str:
                 "title": f.title,
                 "message": f.message,
                 "source_file": f.source_file,
+                "line": f.line,
                 "subject": f.subject,
                 "remediation": f.remediation,
                 "metadata": f.metadata,
@@ -213,7 +217,7 @@ def render_sarif(report: AuditReport) -> str:
                 {
                     "physicalLocation": {
                         "artifactLocation": {"uri": f.source_file.replace("\\", "/")},
-                        "region": {"startLine": 1},
+                        "region": {"startLine": max(1, f.line)},
                     }
                 }
             ],
@@ -230,7 +234,7 @@ def render_sarif(report: AuditReport) -> str:
                 "tool": {
                     "driver": {
                         "name": "ctxguard",
-                        "version": "0.1.0",
+                        "version": "0.2.0",
                         "informationUri": "https://github.com/Tejas2429/ctxguard",
                         "rules": rules_payload,
                     }

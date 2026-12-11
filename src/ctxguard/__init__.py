@@ -2,9 +2,11 @@
 
 from .bloat import analyze_bloat
 from .compact import build_progressive_catalog, compact_tools
+from .config import GuardConfig, SuppressionRule, filter_findings, load_config
 from .lockfile import build_lockfile_data, verify_lockfile, write_lockfile
 from .models import AuditReport, Capability, Finding, ParsedBundle, ServerSpec, Severity, ToolSpec
 from .parsers import parse_target
+from .runtime import ProgressiveMCPServer, inspect_mcp_server, search_catalog, validate_tool_arguments
 from .security import run_security_checks
 from .tokens import estimate_tokens, simulate_loop_costs
 
@@ -12,19 +14,27 @@ __all__ = [
     "AuditReport",
     "Capability",
     "Finding",
+    "GuardConfig",
     "ParsedBundle",
+    "ProgressiveMCPServer",
     "ServerSpec",
     "Severity",
+    "SuppressionRule",
     "ToolSpec",
     "analyze_bloat",
     "build_lockfile_data",
     "build_progressive_catalog",
     "compact_tools",
     "estimate_tokens",
+    "filter_findings",
+    "inspect_mcp_server",
+    "load_config",
     "parse_target",
     "run_security_checks",
+    "search_catalog",
     "simulate_loop_costs",
+    "validate_tool_arguments",
     "verify_lockfile",
     "write_lockfile",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

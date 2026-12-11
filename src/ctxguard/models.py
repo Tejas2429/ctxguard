@@ -58,6 +58,7 @@ class ToolSpec:
     source_file: str
     server_name: str | None = None
     format_kind: str = "mcp"
+    line: int = 1
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class ServerSpec:
     url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
+    line: int = 1
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class InstructionSpec:
     path: str
     kind: str
     content: str
+    line: int = 1
 
 
 @dataclass
@@ -106,6 +109,7 @@ class Finding:
     source_file: str
     subject: str
     remediation: str
+    line: int = 1
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -134,6 +138,7 @@ class LoopCostProjection:
     overhead_pct_of_window: float
     total_overhead_tokens: int
     projected_overhead_usd: float
+    cached_overhead_usd: float = 0.0
 
 
 @dataclass
@@ -153,6 +158,7 @@ class AuditReport:
     cost_projections: list[LoopCostProjection]
     findings: list[Finding]
     parse_errors: list[str] = field(default_factory=list)
+    suppressed_count: int = 0
 
     @property
     def max_severity(self) -> Severity | None:

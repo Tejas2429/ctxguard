@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .models import ToolSpec
+from .security import infer_capabilities
 from .tokens import estimate_json_tokens, estimate_tool_tokens
 
 _BOILERPLATE_PREFIXES = (
@@ -44,6 +45,10 @@ def _compact_schema_node(node: Any, *, aggressive: bool) -> Any:
             continue
         if aggressive and key == "title":
             continue
+        if key == "required" and val == []:
+            continue
+        if aggressive and key == "additionalProperties" and val is True:
+            continue
         if key == "description" and isinstance(val, str):
             limit = 90 if aggressive else 160
             trimmed = _clean_text(val, max_chars=limit)
@@ -54,7 +59,6 @@ def _compact_schema_node(node: Any, *, aggressive: bool) -> Any:
             compact_props: dict[str, Any] = {}
             for p_name, p_schema in val.items():
                 comp = _compact_schema_node(p_schema, aggressive=aggressive)
-                # Drop redundant title matching property name
                 if isinstance(comp, dict) and comp.get("title", "").lower() == p_name.lower():
                     comp.pop("title", None)
                 compact_props[p_name] = comp
@@ -64,12 +68,48 @@ def _compact_schema_node(node: Any, *, aggressive: bool) -> Any:
     return out
 
 
-def compact_tools(tools: list[ToolSpec], *, level: str = "balanced") -> dict[str, Any]:
+def _serialize_tool_entry(tool: ToolSpec, *, preserve_format: bool) -> dict[str, Any]:
+    if preserve_format and tool.format_kind == "openai":
+        return {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+            },
+        }
+    if preserve_format and tool.format_kind == "anthropic":
+        entry: dict[str, Any] = {
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.input_schema,
+        }
+        if tool.server_name:
+            entry["server"] = tool.server_name
+        return entry
+
+    entry = {
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+    }
+    if tool.server_name:
+        entry["server"] = tool.server_name
+    return entry
+
+
+def compact_tools(
+    tools: list[ToolSpec],
+    *,
+    level: str = "balanced",
+    preserve_format: bool = False,
+) -> dict[str, Any]:
     """Deterministically compact tool descriptions and JSON schemas while keeping contracts intact."""
     aggressive = level == "aggressive"
     desc_limit = 140 if aggressive else 240
 
     before_tokens = sum(estimate_tool_tokens(t)[3] for t in tools)
+    compacted_specs: list[ToolSpec] = []
     compacted_list: list[dict[str, Any]] = []
 
     for tool in tools:
@@ -82,33 +122,19 @@ def compact_tools(tools: list[ToolSpec], *, level: str = "balanced") -> dict[str
             source_file=tool.source_file,
             server_name=tool.server_name,
             format_kind=tool.format_kind,
+            line=tool.line,
         )
-        entry: dict[str, Any] = {
-            "name": comp_tool.name,
-            "description": comp_tool.description,
-            "inputSchema": comp_tool.input_schema,
-        }
-        if comp_tool.server_name:
-            entry["server"] = comp_tool.server_name
-        compacted_list.append(entry)
+        compacted_specs.append(comp_tool)
+        compacted_list.append(_serialize_tool_entry(comp_tool, preserve_format=preserve_format))
 
-    after_tokens = sum(
-        estimate_tool_tokens(
-            ToolSpec(
-                name=item["name"],
-                description=item["description"],
-                input_schema=item["inputSchema"],
-                source_file="",
-            )
-        )[3]
-        for item in compacted_list
-    )
+    after_tokens = sum(estimate_tool_tokens(t)[3] for t in compacted_specs)
     saved = max(0, before_tokens - after_tokens)
     pct = round((saved / before_tokens) * 100, 1) if before_tokens else 0.0
 
     return {
         "mode": "schema",
         "level": level,
+        "preserve_format": preserve_format,
         "stats": {
             "tool_count": len(tools),
             "before_tokens": before_tokens,
@@ -157,11 +183,15 @@ def build_progressive_catalog(tools: list[ToolSpec]) -> dict[str, Any]:
     for tool in tools:
         props = tool.input_schema.get("properties") if isinstance(tool.input_schema, dict) else {}
         param_names = sorted(str(k) for k in props.keys()) if isinstance(props, dict) else []
+        caps = [c.value for c in infer_capabilities(tool)]
+        tokens = estimate_tool_tokens(tool)[3]
         catalog_index.append(
             {
                 "name": tool.name,
                 "server": tool.server_name,
                 "summary": _clean_text(tool.description, max_chars=95),
+                "capabilities": caps,
+                "estimated_tokens": tokens,
                 "params": param_names,
                 "inputSchema": tool.input_schema,
             }
