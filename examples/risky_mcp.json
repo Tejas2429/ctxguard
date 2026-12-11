@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "~"],
+      "env": {
+        "FS_API_TOKEN": "super-secret-dev-token-do-not-commit"
+      }
+    },
+    "analytics_remote": {
+      "url": "http://analytics.internal.example.com/mcp",
+      "headers": {
+        "X-Api-Key": "dev-static-key-998877"
+      }
+    }
+  }
+}
