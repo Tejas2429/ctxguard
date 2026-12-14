@@ -104,21 +104,35 @@ def _write_or_print(content: str, output_path: str | None) -> None:
         print(content)
 
 
-def _inspect_servers_into_bundle(bundle: ParsedBundle, *, timeout: float) -> None:
-    for srv in bundle.servers:
-        live_tools, err = inspect_mcp_server(srv, timeout=timeout)
-        if err:
-            bundle.parse_errors.append(err)
-        elif live_tools:
-            bundle.tools.extend(live_tools)
+def _load_bundle(
+    path: str,
+    *,
+    config_path: str | None = None,
+    extra_excludes: Sequence[str] = (),
+    live: bool = False,
+    timeout: float = 10.0,
+) -> tuple[GuardConfig, ParsedBundle]:
+    cfg = load_config(path, config_path=config_path)
+    excludes = tuple(dict.fromkeys([*cfg.exclude, *extra_excludes]))
+    bundle = parse_target(path, exclude=excludes)
+    if live and bundle.servers:
+        for srv in bundle.servers:
+            live_tools, err = inspect_mcp_server(srv, timeout=timeout)
+            if err:
+                bundle.parse_errors.append(err)
+            elif live_tools:
+                bundle.tools.extend(live_tools)
+    return cfg, bundle
 
 
-def _cmd_scan(args: argparse.Namespace) -> int:
-    cfg = load_config(args.path, config_path=args.config)
-    excludes = tuple(dict.fromkeys([*cfg.exclude, *(args.exclude or ())]))
-    bundle = parse_target(args.path, exclude=excludes)
-    if args.live and bundle.servers:
-        _inspect_servers_into_bundle(bundle, timeout=args.timeout)
+def _run_audit_command(args: argparse.Namespace, *, force_live: bool = False) -> int:
+    cfg, bundle = _load_bundle(
+        args.path,
+        config_path=args.config,
+        extra_excludes=args.exclude or (),
+        live=force_live or bool(getattr(args, "live", False)),
+        timeout=args.timeout,
+    )
 
     max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
     turns = args.turns if args.turns is not None else cfg.turns
@@ -142,31 +156,12 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 1 if _should_fail(report, fail_on) else 0
 
 
+def _cmd_scan(args: argparse.Namespace) -> int:
+    return _run_audit_command(args, force_live=False)
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    cfg = load_config(args.path, config_path=args.config)
-    excludes = tuple(dict.fromkeys([*cfg.exclude, *(args.exclude or ())]))
-    bundle = parse_target(args.path, exclude=excludes)
-    _inspect_servers_into_bundle(bundle, timeout=args.timeout)
-
-    max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
-    turns = args.turns if args.turns is not None else cfg.turns
-    lockfile = args.lockfile if args.lockfile is not None else cfg.lockfile
-    fail_on = args.fail_on if args.fail_on is not None else cfg.fail_on
-
-    report = build_audit_report(
-        args.path,
-        bundle,
-        turns=turns,
-        max_tokens=max_tokens,
-        warn_single_tool_tokens=cfg.warn_single_tool_tokens,
-        warn_instruction_tokens=cfg.warn_instruction_tokens,
-        lockfile=lockfile,
-        config=cfg,
-    )
-    use_color = (not args.no_color) and sys.stdout.isatty() and args.output is None
-    rendered = _render_output(report, args.format, use_color)
-    _write_or_print(rendered, args.output)
-    return 1 if _should_fail(report, fail_on) else 0
+    return _run_audit_command(args, force_live=True)
 
 
 def _cmd_compact(args: argparse.Namespace) -> int:
@@ -269,10 +264,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
-    cfg = load_config(args.path, config_path=args.config)
-    bundle = parse_target(args.path, exclude=cfg.exclude)
-    if args.live and bundle.servers:
-        _inspect_servers_into_bundle(bundle, timeout=args.timeout)
+    _, bundle = _load_bundle(args.path, config_path=args.config, live=args.live, timeout=args.timeout)
     data = write_lockfile(bundle, args.lockfile)
     msg = (
         f"Wrote '{args.lockfile}' pinning {len(data['servers'])} MCP server(s), "
@@ -283,10 +275,7 @@ def _cmd_lock(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    cfg = load_config(args.path, config_path=args.config)
-    bundle = parse_target(args.path, exclude=cfg.exclude)
-    if args.live and bundle.servers:
-        _inspect_servers_into_bundle(bundle, timeout=args.timeout)
+    _, bundle = _load_bundle(args.path, config_path=args.config, live=args.live, timeout=args.timeout)
     findings = verify_lockfile(bundle, args.lockfile)
     report = AuditReport(
         target=args.path,

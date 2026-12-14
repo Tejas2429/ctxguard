@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from .models import ToolSpec
-from .security import infer_capabilities, strip_deceptive_unicode
+from .security import DANGEROUS_PARAM_NAMES, INJECTION_TAG_BLOCK_RE, infer_capabilities, strip_deceptive_unicode
 from .tokens import estimate_json_tokens, estimate_tool_tokens
 
 _BOILERPLATE_PREFIXES = (
@@ -20,14 +20,7 @@ _BOILERPLATE_RE = re.compile("^(?:" + "|".join(_BOILERPLATE_PREFIXES) + ")", re.
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _NOISE_SCHEMA_KEYS = frozenset({"$schema", "$id", "examples", "example"})
-_INJECTION_TAG_BLOCK_RE = re.compile(
-    r"<\s*(important|system|instructions?|secret|override)\s*>[\s\S]*?<\s*/\s*\1\s*>",
-    re.IGNORECASE,
-)
 _HTML_DIRECTIVE_RE = re.compile(r"<!--[\s\S]*?-->")
-_HIGH_RISK_PARAMS = frozenset(
-    {"command", "cmd", "shell", "script", "code", "sql", "query", "path", "file_path", "filepath", "url", "uri"}
-)
 
 
 def _clean_text(text: str, max_chars: int | None) -> str:
@@ -131,6 +124,8 @@ def compact_tools(
             server_name=tool.server_name,
             format_kind=tool.format_kind,
             line=tool.line,
+            output_schema=tool.output_schema,
+            annotations=tool.annotations,
         )
         compacted_specs.append(comp_tool)
         compacted_list.append(_serialize_tool_entry(comp_tool, preserve_format=preserve_format))
@@ -227,7 +222,7 @@ def _sanitize_text_value(text: str, stats: dict[str, int]) -> str:
     cleaned = strip_deceptive_unicode(text)
     if cleaned != text:
         stats["stripped_unicode_fields"] += 1
-    cleaned, tag_count = _INJECTION_TAG_BLOCK_RE.subn("", cleaned)
+    cleaned, tag_count = INJECTION_TAG_BLOCK_RE.subn("", cleaned)
     if tag_count:
         stats["removed_injection_tags"] += tag_count
     cleaned, comment_count = _HTML_DIRECTIVE_RE.subn("", cleaned)
@@ -263,7 +258,7 @@ def _sanitize_schema_node(node: Any, *, harden: bool, stats: dict[str, int], par
     if (
         harden
         and out.get("type") == "string"
-        and param_name.lower() in _HIGH_RISK_PARAMS
+        and param_name.lower() in DANGEROUS_PARAM_NAMES
         and not any(k in out for k in ("enum", "pattern", "maxLength", "const"))
     ):
         out["maxLength"] = 1024

@@ -13,9 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctxguard.cli import main
 from ctxguard.compact import build_progressive_catalog, compact_tools
-from ctxguard.config import load_config
 from ctxguard.lockfile import verify_lockfile, write_lockfile
-from ctxguard.models import InstructionSpec, ParsedBundle, ServerSpec, ToolSpec
+from ctxguard.models import ParsedBundle, ServerSpec, ToolSpec
 from ctxguard.parsers import parse_target
 from ctxguard.runtime import ProgressiveMCPServer, inspect_mcp_server, search_catalog, validate_tool_arguments
 from ctxguard.security import run_security_checks

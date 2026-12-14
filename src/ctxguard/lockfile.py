@@ -11,7 +11,7 @@ from typing import Any
 from .models import Finding, InstructionSpec, ParsedBundle, ServerSpec, Severity, ToolSpec
 
 
-def _canonical_hash(payload: Any) -> str:
+def canonical_hash(payload: Any) -> str:
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -53,15 +53,15 @@ def _server_pin(server: ServerSpec) -> dict[str, Any]:
         "command": server.command,
         "args": list(server.args),
         "url": server.url,
-        "sha256": _canonical_hash(normalized),
+        "sha256": canonical_hash(normalized),
     }
 
 
 def _tool_pin(tool: ToolSpec) -> dict[str, Any]:
     desc_hash = hashlib.sha256(tool.description.encode("utf-8")).hexdigest()
-    schema_hash = _canonical_hash(tool.input_schema)
-    out_hash = _canonical_hash(tool.output_schema) if tool.output_schema else None
-    ann_hash = _canonical_hash(tool.annotations) if tool.annotations else None
+    schema_hash = canonical_hash(tool.input_schema)
+    out_hash = canonical_hash(tool.output_schema) if tool.output_schema else None
+    ann_hash = canonical_hash(tool.annotations) if tool.annotations else None
     combined_payload: dict[str, Any] = {
         "name": tool.name,
         "server": tool.server_name,
@@ -72,7 +72,7 @@ def _tool_pin(tool: ToolSpec) -> dict[str, Any]:
         combined_payload["output_schema_sha256"] = out_hash
     if ann_hash:
         combined_payload["annotations_sha256"] = ann_hash
-    combined = _canonical_hash(combined_payload)
+    combined = canonical_hash(combined_payload)
     pin: dict[str, Any] = {
         "name": tool.name,
         "server": tool.server_name,
@@ -97,29 +97,47 @@ def _instruction_pin(instr: InstructionSpec) -> dict[str, Any]:
     }
 
 
+def _index_pins(
+    items: list[Any],
+    *,
+    key_fn: Any,
+    sort_key_fn: Any,
+    pin_fn: Any,
+) -> dict[str, tuple[Any, dict[str, Any]]]:
+    indexed: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for item in sorted(items, key=sort_key_fn):
+        key = _unique_key(key_fn(item), indexed)
+        indexed[key] = (item, pin_fn(item))
+    return indexed
+
+
 def build_lockfile_data(bundle: ParsedBundle) -> dict[str, Any]:
     """Create a deterministic SHA-256 lockfile dictionary for servers, tools, and instructions."""
-    servers_map: dict[str, dict[str, Any]] = {}
-    for srv in sorted(bundle.servers, key=lambda s: (_server_key(s), s.source_file)):
-        key = _unique_key(_server_key(srv), servers_map)
-        servers_map[key] = _server_pin(srv)
-
-    tools_map: dict[str, dict[str, Any]] = {}
-    for tool in sorted(bundle.tools, key=lambda t: (_tool_key(t), t.source_file)):
-        key = _unique_key(_tool_key(tool), tools_map)
-        tools_map[key] = _tool_pin(tool)
-
-    instructions_map: dict[str, dict[str, Any]] = {}
-    for instr in sorted(bundle.instructions, key=lambda i: (_instruction_key(i), i.path)):
-        key = _unique_key(_instruction_key(instr), instructions_map)
-        instructions_map[key] = _instruction_pin(instr)
+    servers_indexed = _index_pins(
+        bundle.servers,
+        key_fn=_server_key,
+        sort_key_fn=lambda s: (_server_key(s), s.source_file),
+        pin_fn=_server_pin,
+    )
+    tools_indexed = _index_pins(
+        bundle.tools,
+        key_fn=_tool_key,
+        sort_key_fn=lambda t: (_tool_key(t), t.source_file),
+        pin_fn=_tool_pin,
+    )
+    instructions_indexed = _index_pins(
+        bundle.instructions,
+        key_fn=_instruction_key,
+        sort_key_fn=lambda i: (_instruction_key(i), i.path),
+        pin_fn=_instruction_pin,
+    )
 
     return {
         "lockfile_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "servers": servers_map,
-        "tools": tools_map,
-        "instructions": instructions_map,
+        "servers": {k: pin for k, (_, pin) in servers_indexed.items()},
+        "tools": {k: pin for k, (_, pin) in tools_indexed.items()},
+        "instructions": {k: pin for k, (_, pin) in instructions_indexed.items()},
     }
 
 
@@ -169,20 +187,24 @@ def verify_lockfile(bundle: ParsedBundle, lock_path: str | Path) -> list[Finding
     has_pinned_instructions = "instructions" in pinned
     pinned_instructions = pinned.get("instructions") or {}
 
-    current_servers: dict[str, tuple[ServerSpec, dict[str, Any]]] = {}
-    for srv in sorted(bundle.servers, key=lambda s: (_server_key(s), s.source_file)):
-        key = _unique_key(_server_key(srv), current_servers)
-        current_servers[key] = (srv, _server_pin(srv))
-
-    current_tools: dict[str, tuple[ToolSpec, dict[str, Any]]] = {}
-    for tool in sorted(bundle.tools, key=lambda t: (_tool_key(t), t.source_file)):
-        key = _unique_key(_tool_key(tool), current_tools)
-        current_tools[key] = (tool, _tool_pin(tool))
-
-    current_instructions: dict[str, tuple[InstructionSpec, dict[str, Any]]] = {}
-    for instr in sorted(bundle.instructions, key=lambda i: (_instruction_key(i), i.path)):
-        key = _unique_key(_instruction_key(instr), current_instructions)
-        current_instructions[key] = (instr, _instruction_pin(instr))
+    current_servers = _index_pins(
+        bundle.servers,
+        key_fn=_server_key,
+        sort_key_fn=lambda s: (_server_key(s), s.source_file),
+        pin_fn=_server_pin,
+    )
+    current_tools = _index_pins(
+        bundle.tools,
+        key_fn=_tool_key,
+        sort_key_fn=lambda t: (_tool_key(t), t.source_file),
+        pin_fn=_tool_pin,
+    )
+    current_instructions = _index_pins(
+        bundle.instructions,
+        key_fn=_instruction_key,
+        sort_key_fn=lambda i: (_instruction_key(i), i.path),
+        pin_fn=_instruction_pin,
+    )
 
     # Server drift checks
     for key, (srv, cur_pin) in current_servers.items():

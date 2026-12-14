@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
 from pathlib import Path
 import sys
@@ -13,11 +12,10 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctxguard.bloat import analyze_bloat
-from ctxguard.cli import main
+from ctxguard.cli import build_audit_report, main
 from ctxguard.compact import build_progressive_catalog, sanitize_tools
-from ctxguard.lockfile import verify_lockfile, write_lockfile
+from ctxguard.lockfile import write_lockfile
 from ctxguard.models import InstructionSpec, ParsedBundle, ServerSpec, ToolSpec
-from ctxguard.parsers import parse_target
 from ctxguard.reporters import render_sarif
 from ctxguard.runtime import ProgressiveMCPServer, sanitize_tool_output, search_catalog
 from ctxguard.security import run_security_checks, strip_deceptive_unicode
@@ -195,10 +193,8 @@ class TestAdvances(unittest.TestCase):
             self.assertTrue((root / "ctxguard.lock.json").is_file())
 
             sarif_out = root / "out.sarif"
-            main(["scan", str(root), "--format", "sarif", "--output", str(sarif_out), "--fail-on", "none"])
-            # Also verify render_sarif populates partialFingerprints when findings exist
-            from ctxguard.cli import build_audit_report
-
+            self.assertEqual(main(["scan", str(root), "--format", "sarif", "--output", str(sarif_out), "--fail-on", "none"]), 0)
+            self.assertTrue(sarif_out.is_file())
             rep = build_audit_report(str(root), ParsedBundle(tools=[t_a], scanned_files=["a.json"]), max_tokens=10)
             sarif = json.loads(render_sarif(rep))
             self.assertIn("partialFingerprints", sarif["runs"][0]["results"][0])

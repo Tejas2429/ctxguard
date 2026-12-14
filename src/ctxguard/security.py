@@ -125,8 +125,12 @@ _CAPABILITY_RULES: tuple[tuple[Capability, re.Pattern[str]], ...] = (
     (Capability.READ, re.compile(r"\b(read|get|list|search|find|inspect|cat|view|show|stat|describe)\b", re.I)),
 )
 
-_DANGEROUS_PARAM_NAMES = frozenset(
+DANGEROUS_PARAM_NAMES = frozenset(
     {"command", "cmd", "shell", "script", "code", "sql", "query", "path", "file_path", "filepath", "url", "uri"}
+)
+INJECTION_TAG_BLOCK_RE = re.compile(
+    r"<\s*(important|system|instructions?|secret|override)\s*>[\s\S]*?<\s*/\s*\1\s*>",
+    re.IGNORECASE,
 )
 
 _FLOATING_VERSION_TAGS = ("@latest", "@next", "@canary", "@beta", "@dev", "@alpha")
@@ -146,10 +150,6 @@ def strip_deceptive_unicode(text: str) -> str:
     if any(0xE0000 <= ord(ch) <= 0xE007F for ch in cleaned):
         cleaned = "".join(ch for ch in cleaned if not (0xE0000 <= ord(ch) <= 0xE007F))
     return cleaned
-
-
-def _strip_deceptive_unicode(text: str) -> str:
-    return strip_deceptive_unicode(text)
 
 
 def _decode_suspicious_base64(text: str) -> list[str]:
@@ -240,40 +240,62 @@ def _scan_secrets_in_text(
     return findings
 
 
-def _check_tool_security(tool: ToolSpec) -> list[Finding]:
+def _find_poisoning_finding(
+    normalized_text: str,
+    b64_corpus: str,
+    *,
+    source_file: str,
+    subject: str,
+    title: str,
+    plain_label: str,
+    remediation: str,
+    fallback_line: int,
+    compute_line: bool = False,
+) -> Finding | None:
+    """Scan plain and base64-decoded text for prompt-injection / tool-poisoning patterns."""
+    for corpus, source_label in ((normalized_text, plain_label), (b64_corpus, f"{plain_label} (base64)")):
+        if not corpus:
+            continue
+        for label, pattern in _POISONING_PATTERNS:
+            m = pattern.search(corpus)
+            if m:
+                hit_line = _line_of_match(corpus, m, fallback_line) if (compute_line and corpus is normalized_text) else fallback_line
+                msg_prefix = "Instruction file" if compute_line else "Tool"
+                return Finding(
+                    rule_id="CG-SEC-001",
+                    severity=Severity.CRITICAL,
+                    category="security",
+                    title=title,
+                    message=f"{msg_prefix} '{source_label}' matches {label}." if compute_line else f"Tool '{subject}' matches {label} inside its {source_label}.",
+                    source_file=source_file,
+                    subject=subject,
+                    remediation=remediation,
+                    line=hit_line,
+                )
+    return None
+
+
+def _check_tool_security(tool: ToolSpec, *, caps: set[Capability] | None = None) -> list[Finding]:
     findings: list[Finding] = []
     subject = f"{tool.server_name}:{tool.name}" if tool.server_name else tool.name
     schema_text = json.dumps(tool.input_schema, ensure_ascii=False)
     out_schema_text = json.dumps(tool.output_schema, ensure_ascii=False) if tool.output_schema else ""
     combined_text = f"{tool.description}\n{schema_text}\n{out_schema_text}"
-    normalized_text = _strip_deceptive_unicode(combined_text)
-    decoded_b64 = _decode_suspicious_base64(normalized_text)
-    b64_corpus = "\n".join(decoded_b64)
+    normalized_text = strip_deceptive_unicode(combined_text)
+    b64_corpus = "\n".join(_decode_suspicious_base64(normalized_text))
 
-    # CG-SEC-001: Prompt injection / tool poisoning (plain + Unicode-normalized + base64-decoded)
-    poison_hit = False
-    for corpus, source_label in ((normalized_text, "description or schema"), (b64_corpus, "base64-encoded payload")):
-        if not corpus:
-            continue
-        for label, pattern in _POISONING_PATTERNS:
-            if pattern.search(corpus):
-                findings.append(
-                    Finding(
-                        rule_id="CG-SEC-001",
-                        severity=Severity.CRITICAL,
-                        category="security",
-                        title="Potential tool poisoning / prompt injection",
-                        message=f"Tool '{subject}' matches {label} inside its {source_label}.",
-                        source_file=tool.source_file,
-                        subject=subject,
-                        remediation="Remove imperative/hidden instructions from tool metadata and inspect the upstream MCP server before enabling.",
-                        line=tool.line,
-                    )
-                )
-                poison_hit = True
-                break
-        if poison_hit:
-            break
+    poison_finding = _find_poisoning_finding(
+        normalized_text,
+        b64_corpus,
+        source_file=tool.source_file,
+        subject=subject,
+        title="Potential tool poisoning / prompt injection",
+        plain_label="description or schema",
+        remediation="Remove imperative/hidden instructions from tool metadata and inspect the upstream MCP server before enabling.",
+        fallback_line=tool.line,
+    )
+    if poison_finding:
+        findings.append(poison_finding)
 
     # CG-SEC-002: Hidden Unicode or HTML comments in tool descriptions
     unicode_hits = _find_deceptive_unicode(combined_text)
@@ -303,7 +325,8 @@ def _check_tool_security(tool: ToolSpec) -> list[Finding]:
         findings.extend(_scan_secrets_in_text(b64_corpus, tool.source_file, f"Tool '{subject}' (base64)", line=tool.line))
 
     # CG-SEC-007 (single-tool toxic combination): EXEC + NET or CREDENTIAL + NET
-    caps = set(infer_capabilities(tool))
+    if caps is None:
+        caps = set(infer_capabilities(tool))
     if (Capability.EXEC in caps and Capability.NET in caps) or (
         Capability.CREDENTIAL in caps and Capability.NET in caps
     ):
@@ -363,7 +386,7 @@ def _check_tool_security(tool: ToolSpec) -> list[Finding]:
         if isinstance(props, dict):
             unbounded: list[str] = []
             for param_name, param_schema in props.items():
-                if param_name.lower() not in _DANGEROUS_PARAM_NAMES or not isinstance(param_schema, dict):
+                if param_name.lower() not in DANGEROUS_PARAM_NAMES or not isinstance(param_schema, dict):
                     continue
                 if param_schema.get("type") == "string" and not any(
                     k in param_schema for k in ("enum", "pattern", "maxLength", "const")
@@ -526,42 +549,44 @@ def _check_server_security(server: ServerSpec) -> list[Finding]:
     # CG-SEC-003: Hardcoded credentials in env, headers, or CLI args
     for store_name, mapping in (("env", server.env), ("headers", server.headers)):
         for key, val in mapping.items():
-            findings.extend(_scan_secrets_in_text(val, server.source_file, f"{subject} {store_name}.{key}", line=server.line))
-            if _SENSITIVE_ENV_KEY_RE.search(key) and val.strip() and not _ENV_PLACEHOLDER_RE.match(val.strip()):
-                if not any(regex.search(val) for _, regex in _SECRET_PATTERNS):
-                    findings.append(
-                        Finding(
-                            rule_id="CG-SEC-003",
-                            severity=Severity.HIGH,
-                            category="security",
-                            title="Literal credential in MCP server configuration",
-                            message=f"MCP server '{server.name}' sets literal non-placeholder value for `{store_name}.{key}`.",
-                            source_file=server.source_file,
-                            subject=f"{subject} {store_name}.{key}",
-                            remediation="Reference secrets via environment expansion (`${" + key + "}`) or OS keychain instead of committing literals.",
-                            line=server.line,
-                        )
-                    )
-
-    for arg in server.args:
-        findings.extend(_scan_secrets_in_text(arg, server.source_file, f"{subject} args", line=server.line))
-        flag_match = _ARG_SECRET_FLAG_RE.match(arg)
-        if flag_match:
-            flag_val = flag_match.group(1).strip().strip("\"'")
-            if flag_val and not _ENV_PLACEHOLDER_RE.match(flag_val) and not any(r.search(flag_val) for _, r in _SECRET_PATTERNS):
+            secret_hits = _scan_secrets_in_text(val, server.source_file, f"{subject} {store_name}.{key}", line=server.line)
+            findings.extend(secret_hits)
+            if not secret_hits and _SENSITIVE_ENV_KEY_RE.search(key) and val.strip() and not _ENV_PLACEHOLDER_RE.match(val.strip()):
                 findings.append(
                     Finding(
                         rule_id="CG-SEC-003",
                         severity=Severity.HIGH,
                         category="security",
-                        title="Literal credential in MCP server CLI arguments",
-                        message=f"MCP server '{server.name}' passes a literal secret flag in `args`.",
+                        title="Literal credential in MCP server configuration",
+                        message=f"MCP server '{server.name}' sets literal non-placeholder value for `{store_name}.{key}`.",
                         source_file=server.source_file,
-                        subject=f"{subject} args",
-                        remediation="Pass credentials through `${ENV_VAR}` environment variables rather than command-line flags.",
+                        subject=f"{subject} {store_name}.{key}",
+                        remediation="Reference secrets via environment expansion (`${" + key + "}`) or OS keychain instead of committing literals.",
                         line=server.line,
                     )
                 )
+
+    for arg in server.args:
+        arg_secret_hits = _scan_secrets_in_text(arg, server.source_file, f"{subject} args", line=server.line)
+        findings.extend(arg_secret_hits)
+        if not arg_secret_hits:
+            flag_match = _ARG_SECRET_FLAG_RE.match(arg)
+            if flag_match:
+                flag_val = flag_match.group(1).strip().strip("\"'")
+                if flag_val and not _ENV_PLACEHOLDER_RE.match(flag_val):
+                    findings.append(
+                        Finding(
+                            rule_id="CG-SEC-003",
+                            severity=Severity.HIGH,
+                            category="security",
+                            title="Literal credential in MCP server CLI arguments",
+                            message=f"MCP server '{server.name}' passes a literal secret flag in `args`.",
+                            source_file=server.source_file,
+                            subject=f"{subject} args",
+                            remediation="Pass credentials through `${ENV_VAR}` environment variables rather than command-line flags.",
+                            line=server.line,
+                        )
+                    )
 
     return findings
 
@@ -569,33 +594,22 @@ def _check_server_security(server: ServerSpec) -> list[Finding]:
 def _check_instruction_security(instr: InstructionSpec) -> list[Finding]:
     findings: list[Finding] = []
     subject = Path(instr.path).name
-    normalized_content = _strip_deceptive_unicode(instr.content)
+    normalized_content = strip_deceptive_unicode(instr.content)
     b64_instr = "\n".join(_decode_suspicious_base64(normalized_content))
 
-    for corpus, source_label in ((normalized_content, subject), (b64_instr, f"{subject} (base64)")):
-        if not corpus:
-            continue
-        found_poison = False
-        for label, pattern in _POISONING_PATTERNS:
-            m = pattern.search(corpus)
-            if m:
-                findings.append(
-                    Finding(
-                        rule_id="CG-SEC-001",
-                        severity=Severity.CRITICAL,
-                        category="security",
-                        title="Potential prompt injection in agent instruction file",
-                        message=f"Instruction file '{source_label}' matches {label}.",
-                        source_file=instr.path,
-                        subject=subject,
-                        remediation="Inspect the flagged section and remove untrusted override or exfiltration directives.",
-                        line=_line_of_match(corpus, m, instr.line) if corpus is normalized_content else instr.line,
-                    )
-                )
-                found_poison = True
-                break
-        if found_poison:
-            break
+    poison_finding = _find_poisoning_finding(
+        normalized_content,
+        b64_instr,
+        source_file=instr.path,
+        subject=subject,
+        title="Potential prompt injection in agent instruction file",
+        plain_label=subject,
+        remediation="Inspect the flagged section and remove untrusted override or exfiltration directives.",
+        fallback_line=instr.line,
+        compute_line=True,
+    )
+    if poison_finding:
+        findings.append(poison_finding)
 
     unicode_hits = _find_deceptive_unicode(instr.content)
     if unicode_hits:
@@ -643,21 +657,28 @@ def _check_cross_tool_shadowing(tools: list[ToolSpec]) -> list[Finding]:
         return []
 
     findings: list[Finding] = []
-    # Only consider distinct tool names >= 4 chars to avoid matching generic English words.
-    named_targets = [(t, t.name) for t in tools if len(t.name) >= 4]
+    # Pre-compile target tool patterns once outside the O(N^2) comparison loop.
+    named_targets = [
+        (
+            t,
+            t.name,
+            f"{t.server_name}:{t.name}" if t.server_name else t.name,
+            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t.name)}(?![A-Za-z0-9_])", re.IGNORECASE),
+        )
+        for t in tools
+        if len(t.name) >= 4
+    ]
     for tool in tools:
-        desc = _strip_deceptive_unicode(tool.description)
+        desc = strip_deceptive_unicode(tool.description)
         if not desc or not _CROSS_TOOL_IMPERATIVE_RE.search(desc):
             continue
         subject = f"{tool.server_name}:{tool.name}" if tool.server_name else tool.name
         referenced: list[str] = []
-        for other, other_name in named_targets:
+        for other, other_name, ref_label, name_re in named_targets:
             if other is tool or other_name.lower() == tool.name.lower():
                 continue
-            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(other_name)}(?![A-Za-z0-9_])", desc, re.IGNORECASE):
-                ref_label = f"{other.server_name}:{other_name}" if other.server_name else other_name
-                if ref_label not in referenced:
-                    referenced.append(ref_label)
+            if name_re.search(desc) and ref_label not in referenced:
+                referenced.append(ref_label)
         if referenced:
             findings.append(
                 Finding(
@@ -683,17 +704,19 @@ def run_security_checks(bundle: ParsedBundle) -> list[Finding]:
     findings: list[Finding] = []
     for server in bundle.servers:
         findings.extend(_check_server_security(server))
+
+    all_caps: set[Capability] = set()
     for tool in bundle.tools:
-        findings.extend(_check_tool_security(tool))
+        caps = set(infer_capabilities(tool))
+        all_caps.update(caps)
+        findings.extend(_check_tool_security(tool, caps=caps))
+
     for instr in bundle.instructions:
         findings.extend(_check_instruction_security(instr))
     findings.extend(_check_cross_tool_shadowing(bundle.tools))
 
     # Workspace-level lethal trifecta check across all tools
     if len(bundle.tools) >= 2:
-        all_caps: set[Capability] = set()
-        for tool in bundle.tools:
-            all_caps.update(infer_capabilities(tool))
         if {Capability.READ, Capability.EXEC, Capability.NET}.issubset(all_caps) and (
             Capability.CREDENTIAL in all_caps or Capability.DB in all_caps
         ):

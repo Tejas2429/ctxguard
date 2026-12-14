@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,14 +12,11 @@ from typing import Any, TextIO
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from .lockfile import canonical_hash
 from .models import ServerSpec, ToolSpec
-from .security import strip_deceptive_unicode
+from .security import INJECTION_TAG_BLOCK_RE, strip_deceptive_unicode
 
 _QUERY_WORD_RE = re.compile(r"[a-z0-9]+")
-_INJECTION_TAG_BLOCK_RE = re.compile(
-    r"<\s*(important|system|instructions?|secret|override)\s*>[\s\S]*?<\s*/\s*\1\s*>",
-    re.IGNORECASE,
-)
 
 _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"db", "database", "sql", "postgres", "mysql", "sqlite", "bigquery", "query", "table", "warehouse"}),
@@ -161,7 +157,7 @@ def sanitize_tool_output(text: str, *, max_chars: int = 12_000) -> tuple[str, li
     if cleaned != text:
         warnings.append("stripped_deceptive_unicode")
 
-    redacted, count = _INJECTION_TAG_BLOCK_RE.subn("[REDACTED_DIRECTIVE_TAG]", cleaned)
+    redacted, count = INJECTION_TAG_BLOCK_RE.subn("[REDACTED_DIRECTIVE_TAG]", cleaned)
     if count:
         cleaned = redacted
         warnings.append("redacted_injection_tag")
@@ -252,8 +248,15 @@ def _rpc_http_exchange(
     return responses
 
 
-def inspect_mcp_server(server: ServerSpec, *, timeout: float = 10.0) -> tuple[list[ToolSpec], str | None]:
-    """Connect to a configured stdio or HTTP MCP server and query live `tools/list`."""
+def _execute_mcp_rpc(
+    server: ServerSpec,
+    method: str,
+    params: dict[str, Any],
+    *,
+    client_name: str,
+    timeout: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Perform MCP initialize handshake + single JSON-RPC call over stdio or HTTP."""
     requests = [
         {
             "jsonrpc": "2.0",
@@ -262,34 +265,37 @@ def inspect_mcp_server(server: ServerSpec, *, timeout: float = 10.0) -> tuple[li
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "ctxguard", "version": "0.3.0"},
+                "clientInfo": {"name": client_name, "version": "0.3.0"},
             },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
     ]
 
     try:
         if server.command:
-            responses = _rpc_stdio_exchange(
-                server.command,
-                server.args,
-                server.env,
-                requests,
-                timeout=timeout,
-            )
+            responses = _rpc_stdio_exchange(server.command, server.args, server.env, requests, timeout=timeout)
         elif server.url:
             responses = _rpc_http_exchange(server, requests, timeout=timeout)
         else:
-            return [], f"Server '{server.name}' has neither command nor url."
+            return None, f"Server '{server.name}' has neither command nor url."
     except (OSError, TimeoutError, URLError, RuntimeError, json.JSONDecodeError) as exc:
-        return [], f"Failed inspecting server '{server.name}': {exc}"
+        return None, f"Failed calling `{method}` on server '{server.name}': {exc}"
 
-    tools_msg = next((r for r in responses if r.get("id") == 2), None)
-    if not tools_msg:
-        return [], f"Server '{server.name}' did not return a `tools/list` response."
-    if "error" in tools_msg:
-        return [], f"Server '{server.name}' returned RPC error: {tools_msg['error']}"
+    reply = next((r for r in responses if r.get("id") == 2), None)
+    if not reply:
+        return None, f"Server '{server.name}' did not return a `{method}` response."
+    if "error" in reply:
+        return None, f"Server '{server.name}' returned RPC error: {reply['error']}"
+    return reply, None
+
+
+def inspect_mcp_server(server: ServerSpec, *, timeout: float = 10.0) -> tuple[list[ToolSpec], str | None]:
+    """Connect to a configured stdio or HTTP MCP server and query live `tools/list`."""
+    tools_msg, err = _execute_mcp_rpc(server, "tools/list", {}, client_name="ctxguard", timeout=timeout)
+    if err:
+        return [], err
+    assert tools_msg is not None
 
     raw_tools = (tools_msg.get("result") or {}).get("tools") or []
     tools: list[ToolSpec] = []
@@ -323,48 +329,18 @@ def call_mcp_tool(
     timeout: float = 15.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Dispatch a single JSON-RPC `tools/call` request to a stdio or HTTP MCP server."""
-    requests = [
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "ctxguard-gateway", "version": "0.3.0"},
-            },
-        },
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": arguments},
-        },
-    ]
-
-    try:
-        if server.command:
-            responses = _rpc_stdio_exchange(server.command, server.args, server.env, requests, timeout=timeout)
-        elif server.url:
-            responses = _rpc_http_exchange(server, requests, timeout=timeout)
-        else:
-            return None, f"Backend server '{server.name}' has neither command nor url."
-    except (OSError, TimeoutError, URLError, RuntimeError, json.JSONDecodeError) as exc:
-        return None, f"Backend dispatch failed for '{server.name}:{tool_name}': {exc}"
-
-    call_msg = next((r for r in responses if r.get("id") == 2), None)
-    if not call_msg:
-        return None, f"Backend server '{server.name}' did not respond to `tools/call`."
-    if "error" in call_msg:
-        return None, f"Backend RPC error: {call_msg['error']}"
+    call_msg, err = _execute_mcp_rpc(
+        server,
+        "tools/call",
+        {"name": tool_name, "arguments": arguments},
+        client_name="ctxguard-gateway",
+        timeout=timeout,
+    )
+    if err:
+        return None, err
+    assert call_msg is not None
     result = call_msg.get("result")
     return (result if isinstance(result, dict) else {"content": [{"type": "text", "text": str(result)}]}), None
-
-
-def _canonical_schema_sha256(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 class ProgressiveMCPServer:
@@ -417,7 +393,7 @@ class ProgressiveMCPServer:
         matched = next((self.pinned_tools[k] for k in candidates if k in self.pinned_tools), None)
         if not matched:
             return f"Tool '{tool_name}' is not pinned in lockfile (fail-closed policy)."
-        schema_hash = _canonical_schema_sha256(entry.get("inputSchema") or {})
+        schema_hash = canonical_hash(entry.get("inputSchema") or {})
         if matched.get("schema_sha256") != schema_hash:
             return f"Tool '{tool_name}' schema hash mismatches lockfile (potential rug pull)."
         return None

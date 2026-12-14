@@ -158,19 +158,16 @@ def analyze_bloat(
         else:
             seen_names[key] = tool
 
-    sigs = [(t, _tool_signature_tokens(t)) for t in bundle.tools]
-    reported_pairs: set[tuple[int, int]] = set()
+    # Pre-filter tools with <4 signature tokens before O(N^2) Jaccard check; i < j guarantees unique pairs.
+    sigs = [(t, sig) for t in bundle.tools if len(sig := _tool_signature_tokens(t)) >= 4]
     for i in range(len(sigs)):
         t1, s1 = sigs[i]
-        if len(s1) < 4:
-            continue
         for j in range(i + 1, len(sigs)):
             t2, s2 = sigs[j]
-            if len(s2) < 4 or t1.name.lower() == t2.name.lower():
+            if t1.name.lower() == t2.name.lower():
                 continue
             jaccard = len(s1 & s2) / len(s1 | s2)
-            if jaccard >= 0.72 and (i, j) not in reported_pairs:
-                reported_pairs.add((i, j))
+            if jaccard >= 0.72:
                 findings.append(
                     Finding(
                         rule_id="CG-CTX-003",

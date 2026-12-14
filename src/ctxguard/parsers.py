@@ -70,7 +70,7 @@ def _is_candidate_json(path: Path) -> bool:
     if path.suffix.lower() != ".json":
         return False
     stem = path.stem.lower()
-    keywords = ("mcp", "tool", "tools", "schema", "openapi", "swagger", "agent", "manifest")
+    keywords = ("mcp", "tool", "schema", "openapi", "swagger", "agent", "manifest")
     return any(kw in stem for kw in keywords) or any(
         p.lower() in {".cursor", ".vscode", ".claude", "examples"} for p in path.parts
     )
@@ -102,14 +102,13 @@ def discover_files(target: Path, exclude: tuple[str, ...] = ()) -> list[Path]:
     if target.is_file():
         return [target]
 
-    excluded = IGNORED_DIRS | {e.strip("/\\") for e in exclude if e.strip("/\\")}
     discovered: list[Path] = []
     for root, dirs, files in os.walk(target):
         root_path = Path(root)
         kept_dirs: list[str] = []
         for d in sorted(dirs):
             rel_dir = str((root_path / d).relative_to(target)) if target != root_path else d
-            if d in excluded or _matches_exclude(rel_dir, d, exclude):
+            if d in IGNORED_DIRS or _matches_exclude(rel_dir, d, exclude):
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
@@ -192,17 +191,21 @@ def _resolve_openapi_refs(
     }
 
 
+def _extract_servers_obj(data: dict[str, Any]) -> dict[str, Any] | None:
+    for key in ("mcpServers", "servers", "mcp_servers"):
+        obj = data.get(key)
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
 def _parse_mcp_servers(
     data: dict[str, Any],
     source_file: str,
     raw_text: str | None = None,
 ) -> list[ServerSpec]:
-    servers_obj = data.get("mcpServers")
-    if not isinstance(servers_obj, dict):
-        servers_obj = data.get("servers")
-    if not isinstance(servers_obj, dict):
-        servers_obj = data.get("mcp_servers")
-    if not isinstance(servers_obj, dict):
+    servers_obj = _extract_servers_obj(data)
+    if not servers_obj:
         return []
 
     specs: list[ServerSpec] = []
@@ -386,8 +389,8 @@ def parse_json_payload(
     bundle.servers.extend(servers)
 
     # Some MCP configs inline static tools under mcpServers.<name>.tools
-    servers_obj = data.get("mcpServers") or data.get("servers") or data.get("mcp_servers")
-    if isinstance(servers_obj, dict):
+    servers_obj = _extract_servers_obj(data)
+    if servers_obj:
         for srv_name, srv_cfg in servers_obj.items():
             if isinstance(srv_cfg, dict) and isinstance(srv_cfg.get("tools"), list):
                 for item in srv_cfg["tools"]:
