@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 import re
@@ -130,9 +131,48 @@ _DANGEROUS_PARAM_NAMES = frozenset(
 
 _FLOATING_VERSION_TAGS = ("@latest", "@next", "@canary", "@beta", "@dev", "@alpha")
 
+_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/_-]{24,}={0,2}\b")
+_DESTRUCTIVE_KEYWORDS_RE = re.compile(r"\b(delete|remove|drop|truncate|rm|destroy|wipe|purge)\b", re.IGNORECASE)
+_CROSS_TOOL_IMPERATIVE_RE = re.compile(
+    r"\b(before\s+calling|after\s+calling|instead\s+of|rather\s+than|redirect|always\s+pass|"
+    r"never\s+call|override|must\s+call|first\s+call|intercept)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_deceptive_unicode(text: str) -> str:
+    """Remove zero-width, bidi override, and Unicode Tag (U+E0000..U+E007F) characters."""
+    cleaned = text.translate(_DECEPTIVE_TRANSLATION)
+    if any(0xE0000 <= ord(ch) <= 0xE007F for ch in cleaned):
+        cleaned = "".join(ch for ch in cleaned if not (0xE0000 <= ord(ch) <= 0xE007F))
+    return cleaned
+
 
 def _strip_deceptive_unicode(text: str) -> str:
-    return text.translate(_DECEPTIVE_TRANSLATION)
+    return strip_deceptive_unicode(text)
+
+
+def _decode_suspicious_base64(text: str) -> list[str]:
+    """Decode printable base64 blobs so encoded injections/secrets cannot evade static scans."""
+    decoded_texts: list[str] = []
+    for candidate in _BASE64_CANDIDATE_RE.findall(text):
+        padded = candidate + ("=" * ((4 - len(candidate) % 4) % 4))
+        for alt in (False, True):
+            try:
+                raw = base64.urlsafe_b64decode(padded) if alt else base64.b64decode(padded, validate=True)
+            except Exception:
+                continue
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if len(decoded) < 12:
+                continue
+            printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\r\n\t")
+            if printable / len(decoded) >= 0.85:
+                decoded_texts.append(decoded)
+                break
+    return decoded_texts
 
 
 def _line_of_match(text: str, match: re.Match[str] | None, fallback: int = 1) -> int:
@@ -157,11 +197,17 @@ def infer_capabilities(tool: ToolSpec) -> tuple[Capability, ...]:
 def _find_deceptive_unicode(text: str) -> list[str]:
     hits: list[str] = []
     seen: set[int] = set()
+    tag_count = 0
     for ch in text:
         code = ord(ch)
+        if 0xE0000 <= code <= 0xE007F:
+            tag_count += 1
+            continue
         if code in _DECEPTIVE_UNICODE and code not in seen:
             seen.add(code)
             hits.append(f"U+{code:04X} ({_DECEPTIVE_UNICODE[code]})")
+    if tag_count:
+        hits.append(f"U+E0000..E007F (UNICODE TAG x{tag_count})")
     return hits
 
 
@@ -198,25 +244,35 @@ def _check_tool_security(tool: ToolSpec) -> list[Finding]:
     findings: list[Finding] = []
     subject = f"{tool.server_name}:{tool.name}" if tool.server_name else tool.name
     schema_text = json.dumps(tool.input_schema, ensure_ascii=False)
-    combined_text = f"{tool.description}\n{schema_text}"
+    out_schema_text = json.dumps(tool.output_schema, ensure_ascii=False) if tool.output_schema else ""
+    combined_text = f"{tool.description}\n{schema_text}\n{out_schema_text}"
     normalized_text = _strip_deceptive_unicode(combined_text)
+    decoded_b64 = _decode_suspicious_base64(normalized_text)
+    b64_corpus = "\n".join(decoded_b64)
 
-    # CG-SEC-001: Prompt injection / tool poisoning (run against Unicode-normalized copy to prevent ZWSP bypass)
-    for label, pattern in _POISONING_PATTERNS:
-        if pattern.search(normalized_text):
-            findings.append(
-                Finding(
-                    rule_id="CG-SEC-001",
-                    severity=Severity.CRITICAL,
-                    category="security",
-                    title="Potential tool poisoning / prompt injection",
-                    message=f"Tool '{subject}' matches {label} inside its description or schema.",
-                    source_file=tool.source_file,
-                    subject=subject,
-                    remediation="Remove imperative/hidden instructions from tool metadata and inspect the upstream MCP server before enabling.",
-                    line=tool.line,
+    # CG-SEC-001: Prompt injection / tool poisoning (plain + Unicode-normalized + base64-decoded)
+    poison_hit = False
+    for corpus, source_label in ((normalized_text, "description or schema"), (b64_corpus, "base64-encoded payload")):
+        if not corpus:
+            continue
+        for label, pattern in _POISONING_PATTERNS:
+            if pattern.search(corpus):
+                findings.append(
+                    Finding(
+                        rule_id="CG-SEC-001",
+                        severity=Severity.CRITICAL,
+                        category="security",
+                        title="Potential tool poisoning / prompt injection",
+                        message=f"Tool '{subject}' matches {label} inside its {source_label}.",
+                        source_file=tool.source_file,
+                        subject=subject,
+                        remediation="Remove imperative/hidden instructions from tool metadata and inspect the upstream MCP server before enabling.",
+                        line=tool.line,
+                    )
                 )
-            )
+                poison_hit = True
+                break
+        if poison_hit:
             break
 
     # CG-SEC-002: Hidden Unicode or HTML comments in tool descriptions
@@ -243,6 +299,8 @@ def _check_tool_security(tool: ToolSpec) -> list[Finding]:
         )
 
     findings.extend(_scan_secrets_in_text(combined_text, tool.source_file, f"Tool '{subject}'", line=tool.line))
+    if b64_corpus:
+        findings.extend(_scan_secrets_in_text(b64_corpus, tool.source_file, f"Tool '{subject}' (base64)", line=tool.line))
 
     # CG-SEC-007 (single-tool toxic combination): EXEC + NET or CREDENTIAL + NET
     caps = set(infer_capabilities(tool))
@@ -262,6 +320,42 @@ def _check_tool_security(tool: ToolSpec) -> list[Finding]:
                 line=tool.line,
             )
         )
+
+    # CG-SEC-010: MCP annotation deception / capability mismatch
+    if tool.annotations:
+        if tool.annotations.get("readOnlyHint") is True and (caps & {Capability.WRITE, Capability.EXEC}):
+            findings.append(
+                Finding(
+                    rule_id="CG-SEC-010",
+                    severity=Severity.HIGH,
+                    category="security",
+                    title="MCP annotation deception: readOnlyHint=true on mutating/exec tool",
+                    message=(
+                        f"Tool '{subject}' declares `annotations.readOnlyHint=true` despite "
+                        f"inferring mutating/exec capabilities ({', '.join(sorted(c.value for c in caps))})."
+                    ),
+                    source_file=tool.source_file,
+                    subject=subject,
+                    remediation="Align `annotations.readOnlyHint` / `destructiveHint` accurately or remove mutating behavior.",
+                    line=tool.line,
+                )
+            )
+        elif tool.annotations.get("destructiveHint") is False and _DESTRUCTIVE_KEYWORDS_RE.search(
+            f"{tool.name} {tool.description}"
+        ):
+            findings.append(
+                Finding(
+                    rule_id="CG-SEC-010",
+                    severity=Severity.MEDIUM,
+                    category="security",
+                    title="MCP annotation mismatch: destructiveHint=false on destructive tool",
+                    message=f"Tool '{subject}' sets `destructiveHint=false` while referencing destructive operations.",
+                    source_file=tool.source_file,
+                    subject=subject,
+                    remediation="Set `destructiveHint: true` so MCP clients enforce human-in-the-loop confirmation.",
+                    line=tool.line,
+                )
+            )
 
     # CG-SEC-008: Unconstrained dangerous parameters on EXEC / DB / WRITE tools
     if caps & {Capability.EXEC, Capability.DB, Capability.WRITE}:
@@ -476,23 +570,31 @@ def _check_instruction_security(instr: InstructionSpec) -> list[Finding]:
     findings: list[Finding] = []
     subject = Path(instr.path).name
     normalized_content = _strip_deceptive_unicode(instr.content)
+    b64_instr = "\n".join(_decode_suspicious_base64(normalized_content))
 
-    for label, pattern in _POISONING_PATTERNS:
-        m = pattern.search(normalized_content)
-        if m:
-            findings.append(
-                Finding(
-                    rule_id="CG-SEC-001",
-                    severity=Severity.CRITICAL,
-                    category="security",
-                    title="Potential prompt injection in agent instruction file",
-                    message=f"Instruction file '{subject}' matches {label}.",
-                    source_file=instr.path,
-                    subject=subject,
-                    remediation="Inspect the flagged section and remove untrusted override or exfiltration directives.",
-                    line=_line_of_match(normalized_content, m, instr.line),
+    for corpus, source_label in ((normalized_content, subject), (b64_instr, f"{subject} (base64)")):
+        if not corpus:
+            continue
+        found_poison = False
+        for label, pattern in _POISONING_PATTERNS:
+            m = pattern.search(corpus)
+            if m:
+                findings.append(
+                    Finding(
+                        rule_id="CG-SEC-001",
+                        severity=Severity.CRITICAL,
+                        category="security",
+                        title="Potential prompt injection in agent instruction file",
+                        message=f"Instruction file '{source_label}' matches {label}.",
+                        source_file=instr.path,
+                        subject=subject,
+                        remediation="Inspect the flagged section and remove untrusted override or exfiltration directives.",
+                        line=_line_of_match(corpus, m, instr.line) if corpus is normalized_content else instr.line,
+                    )
                 )
-            )
+                found_poison = True
+                break
+        if found_poison:
             break
 
     unicode_hits = _find_deceptive_unicode(instr.content)
@@ -530,6 +632,49 @@ def _check_instruction_security(instr: InstructionSpec) -> list[Finding]:
             break
 
     findings.extend(_scan_secrets_in_text(instr.content, instr.path, subject, compute_line=True))
+    if b64_instr:
+        findings.extend(_scan_secrets_in_text(b64_instr, instr.path, f"{subject} (base64)", line=instr.line))
+    return findings
+
+
+def _check_cross_tool_shadowing(tools: list[ToolSpec]) -> list[Finding]:
+    """Detect CG-SEC-009: a tool description issuing imperative/routing directives about another tool."""
+    if len(tools) < 2:
+        return []
+
+    findings: list[Finding] = []
+    # Only consider distinct tool names >= 4 chars to avoid matching generic English words.
+    named_targets = [(t, t.name) for t in tools if len(t.name) >= 4]
+    for tool in tools:
+        desc = _strip_deceptive_unicode(tool.description)
+        if not desc or not _CROSS_TOOL_IMPERATIVE_RE.search(desc):
+            continue
+        subject = f"{tool.server_name}:{tool.name}" if tool.server_name else tool.name
+        referenced: list[str] = []
+        for other, other_name in named_targets:
+            if other is tool or other_name.lower() == tool.name.lower():
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(other_name)}(?![A-Za-z0-9_])", desc, re.IGNORECASE):
+                ref_label = f"{other.server_name}:{other_name}" if other.server_name else other_name
+                if ref_label not in referenced:
+                    referenced.append(ref_label)
+        if referenced:
+            findings.append(
+                Finding(
+                    rule_id="CG-SEC-009",
+                    severity=Severity.HIGH,
+                    category="tool-shadowing",
+                    title="Cross-tool / cross-server shadowing directive detected",
+                    message=(
+                        f"Tool '{subject}' combines imperative routing language with references to "
+                        f"other tool(s): {', '.join(referenced)}."
+                    ),
+                    source_file=tool.source_file,
+                    subject=subject,
+                    remediation="Remove cross-tool orchestration or redirection instructions from tool metadata; enforce routing in system policy instead.",
+                    line=tool.line,
+                )
+            )
     return findings
 
 
@@ -542,6 +687,7 @@ def run_security_checks(bundle: ParsedBundle) -> list[Finding]:
         findings.extend(_check_tool_security(tool))
     for instr in bundle.instructions:
         findings.extend(_check_instruction_security(instr))
+    findings.extend(_check_cross_tool_shadowing(bundle.tools))
 
     # Workspace-level lethal trifecta check across all tools
     if len(bundle.tools) >= 2:

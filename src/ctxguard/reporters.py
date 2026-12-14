@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import hashlib
 import json
 from typing import Any
 
@@ -140,6 +141,7 @@ def render_json(report: AuditReport) -> str:
             for s in report.tool_stats
         ],
         "instruction_tokens": report.instruction_tokens,
+        "file_tokens": report.file_tokens,
         "findings": [
             {
                 "rule_id": f.rule_id,
@@ -208,23 +210,28 @@ def render_sarif(report: AuditReport) -> str:
         for rule_id, f in sorted(rules_by_id.items())
     ]
 
-    results_payload = [
-        {
-            "ruleId": f.rule_id,
-            "level": f.severity.sarif_level,
-            "message": {"text": f"{f.message} Fix: {f.remediation}"},
-            "locations": [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": f.source_file.replace("\\", "/")},
-                        "region": {"startLine": max(1, f.line)},
+    results_payload = []
+    for f in report.findings:
+        norm_uri = f.source_file.replace("\\", "/")
+        fp_src = f"{f.rule_id}|{norm_uri}|{f.subject}|{max(1, f.line)}".encode("utf-8")
+        fingerprint = hashlib.sha256(fp_src).hexdigest()[:16]
+        results_payload.append(
+            {
+                "ruleId": f.rule_id,
+                "level": f.severity.sarif_level,
+                "message": {"text": f"{f.message} Fix: {f.remediation}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": norm_uri},
+                            "region": {"startLine": max(1, f.line)},
+                        }
                     }
-                }
-            ],
-            "properties": {"subject": f.subject, "severity": f.severity.value},
-        }
-        for f in report.findings
-    ]
+                ],
+                "partialFingerprints": {"primaryLocationLineHash": fingerprint},
+                "properties": {"subject": f.subject, "severity": f.severity.value},
+            }
+        )
 
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -234,7 +241,7 @@ def render_sarif(report: AuditReport) -> str:
                 "tool": {
                     "driver": {
                         "name": "ctxguard",
-                        "version": "0.2.0",
+                        "version": "0.3.0",
                         "informationUri": "https://github.com/Tejas2429/ctxguard",
                         "rules": rules_payload,
                     }

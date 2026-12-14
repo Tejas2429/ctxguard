@@ -77,7 +77,7 @@ def estimate_tool_tokens(tool: ToolSpec) -> tuple[int, int, int, int]:
     """Return (name_tokens, description_tokens, schema_tokens, total_tokens) for a ToolSpec."""
     name_t = estimate_tokens(tool.name)
     desc_t = estimate_tokens(tool.description)
-    schema_t = estimate_json_tokens(tool.input_schema)
+    schema_t = estimate_json_tokens(tool.input_schema) + estimate_json_tokens(tool.output_schema)
     # Include slight structural overhead for tool wrapper keys (~6 tokens per tool).
     total_t = name_t + desc_t + schema_t + 6
     return name_t, desc_t, schema_t, total_t

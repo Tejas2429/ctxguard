@@ -268,6 +268,10 @@ def _normalize_tool_entry(
         return None
     raw_schema = entry.get("inputSchema") or entry.get("input_schema") or entry.get("parameters")
     schema = raw_schema if isinstance(raw_schema, dict) else {}
+    raw_out = entry.get("outputSchema") or entry.get("output_schema")
+    out_schema = raw_out if isinstance(raw_out, dict) else {}
+    raw_ann = entry.get("annotations")
+    annotations = raw_ann if isinstance(raw_ann, dict) else {}
     if "inputSchema" in entry:
         fmt_kind = "mcp"
     elif "input_schema" in entry:
@@ -282,6 +286,8 @@ def _normalize_tool_entry(
         server_name=server_name or entry.get("server") or entry.get("server_name"),
         format_kind=fmt_kind,
         line=_find_line_number(raw_text, str(name)),
+        output_schema=out_schema,
+        annotations=annotations,
     )
 
 

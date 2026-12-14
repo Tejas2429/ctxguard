@@ -9,7 +9,7 @@ import sys
 from typing import Sequence
 
 from .bloat import analyze_bloat
-from .compact import build_progressive_catalog, compact_tools
+from .compact import build_progressive_catalog, compact_tools, sanitize_tools
 from .config import GuardConfig, filter_findings, load_config
 from .lockfile import verify_lockfile, write_lockfile
 from .models import AuditReport, ParsedBundle, Severity
@@ -50,6 +50,10 @@ def build_audit_report(
     total_ctx = total_tool_tokens + total_instr_tokens
     projections = simulate_loop_costs(total_ctx, turns=turns)
 
+    file_tokens: dict[str, int] = dict(instr_tokens)
+    for stat in tool_stats:
+        file_tokens[stat.source_file] = file_tokens.get(stat.source_file, 0) + stat.total_tokens
+
     raw_findings = [*sec_findings, *bloat_findings, *lock_findings]
     suppressed_count = 0
     if config and config.suppressions:
@@ -70,6 +74,7 @@ def build_audit_report(
         findings=raw_findings,
         parse_errors=bundle.parse_errors,
         suppressed_count=suppressed_count,
+        file_tokens=file_tokens,
     )
 
 
@@ -191,13 +196,74 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sanitize(args: argparse.Namespace) -> int:
+    cfg = load_config(args.path, config_path=args.config)
+    bundle = parse_target(args.path, exclude=cfg.exclude)
+    if not bundle.tools:
+        _write_or_print(json.dumps({"error": f"No tool schemas discovered under '{args.path}'."}, indent=2), args.output)
+        return 1
+    result = sanitize_tools(
+        bundle.tools,
+        harden_schemas=not args.no_harden,
+        preserve_format=args.preserve_format,
+    )
+    _write_or_print(json.dumps(result, indent=2, ensure_ascii=False), args.output)
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.path)
+    if root.is_file():
+        root = root.parent
+    root.mkdir(parents=True, exist_ok=True)
+
+    created: list[str] = []
+    toml_path = root / ".ctxguard.toml"
+    if args.force or not toml_path.exists():
+        toml_path.write_text(
+            'max_tokens = 4000\n'
+            'turns = 20\n'
+            'fail_on = "high"\n'
+            'lockfile = "ctxguard.lock.json"\n'
+            'exclude = ["examples"]\n',
+            encoding="utf-8",
+        )
+        created.append(str(toml_path))
+
+    ignore_path = root / ".ctxguardignore"
+    if args.force or not ignore_path.exists():
+        ignore_path.write_text("# Patterns ignored by ctxguard scans\nexamples/\n", encoding="utf-8")
+        created.append(str(ignore_path))
+
+    lock_path = root / "ctxguard.lock.json"
+    if args.force or not lock_path.exists():
+        cfg = load_config(root)
+        bundle = parse_target(root, exclude=cfg.exclude)
+        write_lockfile(bundle, lock_path)
+        created.append(str(lock_path))
+
+    _write_or_print(json.dumps({"initialized": created}, indent=2), None)
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     catalog_path = Path(args.catalog)
     if not catalog_path.is_file():
         print(f"Catalog file not found: {catalog_path}", file=sys.stderr)
         return 1
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    server = ProgressiveMCPServer(catalog)
+    backends: dict[str, Any] = {}
+    if args.backends:
+        backend_bundle = parse_target(args.backends)
+        backends = {srv.name: srv for srv in backend_bundle.servers}
+    server = ProgressiveMCPServer(
+        catalog,
+        backends=backends,
+        execute=args.execute,
+        lockfile=args.lockfile,
+        max_response_chars=args.max_response_chars,
+        timeout=args.timeout,
+    )
     server.serve_stdio()
     return 0
 
@@ -331,14 +397,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_compact.add_argument("--output", "-o", help="Write compacted JSON to file")
     p_compact.set_defaults(func=_cmd_compact)
 
+    p_sanitize = sub.add_parser("sanitize", help="Strip poisoning/hidden Unicode and harden tool parameter schemas.")
+    p_sanitize.add_argument("path", nargs="?", default=".", help="Directory or file containing tool schemas")
+    p_sanitize.add_argument("--no-harden", action="store_true", help="Only strip injections/Unicode without tightening schema bounds")
+    p_sanitize.add_argument("--preserve-format", action="store_true", help="Keep OpenAI/Anthropic wrapper structure")
+    p_sanitize.add_argument("--config", default=None, help="Path to .ctxguard.toml configuration file")
+    p_sanitize.add_argument("--output", "-o", help="Write sanitized JSON to file")
+    p_sanitize.set_defaults(func=_cmd_sanitize)
+
+    p_init = sub.add_parser("init", help="Initialize .ctxguard.toml, .ctxguardignore, and baseline ctxguard.lock.json.")
+    p_init.add_argument("path", nargs="?", default=".", help="Workspace directory to initialize")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing ctxguard config/lockfile")
+    p_init.set_defaults(func=_cmd_init)
+
     p_search = sub.add_parser("search", help="Search a progressive-disclosure catalog generated by `compact`.")
     p_search.add_argument("catalog", help="Path to progressive catalog JSON")
     p_search.add_argument("query", help="Keyword or capability query")
     p_search.add_argument("--limit", type=int, default=5, help="Max results to return (default: 5)")
     p_search.set_defaults(func=_cmd_search)
 
-    p_serve = sub.add_parser("serve", help="Run a stdio MCP server exposing the 2 progressive meta-tools.")
+    p_serve = sub.add_parser("serve", help="Run a zero-trust stdio MCP gateway exposing the 2 progressive meta-tools.")
     p_serve.add_argument("--catalog", required=True, help="Path to progressive catalog JSON")
+    p_serve.add_argument("--backends", default=None, help="MCP config file/dir defining downstream backend servers")
+    p_serve.add_argument("--lockfile", default=None, help="Enforce fail-closed lockfile verification before ctx_call_tool")
+    p_serve.add_argument("--execute", action="store_true", help="Forward validated calls to configured backend MCP servers")
+    p_serve.add_argument("--max-response-chars", type=int, default=12_000, help="Truncate downstream tool text outputs beyond N chars")
+    p_serve.add_argument("--timeout", type=float, default=15.0, help="Backend dispatch timeout in seconds (default: 15)")
     p_serve.set_defaults(func=_cmd_serve)
 
     p_lock = sub.add_parser("lock", help="Generate SHA-256 cryptographic lockfile for servers, tools, and instructions.")

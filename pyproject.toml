@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxguard"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency CLI & library to audit, compact, and lockfile-pin AI agent tool schemas, MCP configs, and instruction files."
 readme = "README.md"
 license = { text = "MIT" }

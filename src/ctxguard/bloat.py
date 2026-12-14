@@ -80,9 +80,27 @@ def analyze_bloat(
             )
 
     total_tool_tokens = sum(s.total_tokens for s in tool_stats)
-    total_context_tokens = total_tool_tokens + sum(instruction_tokens.values())
+    total_instr_tokens = sum(instruction_tokens.values())
+    total_context_tokens = total_tool_tokens + total_instr_tokens
 
-    if total_context_tokens > high_total_tokens:
+    per_file_tools: dict[str, int] = {}
+    for stat in tool_stats:
+        per_file_tools[stat.source_file] = per_file_tools.get(stat.source_file, 0) + stat.total_tokens
+
+    # If multiple standalone tool manifests exist, evaluate budget against the heaviest profile + instructions
+    # so separate agent configs in one repo don't trigger false combined-budget alerts.
+    effective_context_tokens = (
+        max(per_file_tools.values(), default=0) + total_instr_tokens
+        if len(per_file_tools) > 1
+        else total_context_tokens
+    )
+    budget_source = (
+        max(per_file_tools, key=lambda k: per_file_tools[k])
+        if len(per_file_tools) > 1
+        else (bundle.scanned_files[0] if bundle.scanned_files else ".")
+    )
+
+    if effective_context_tokens > high_total_tokens:
         findings.append(
             Finding(
                 rule_id="CG-CTX-001",
@@ -90,15 +108,15 @@ def analyze_bloat(
                 category="context-bloat",
                 title="Severe context-window bloat (attention cliff risk)",
                 message=(
-                    f"Combined tool schemas and instructions burn ~{total_context_tokens:,} tokens per turn "
+                    f"Context profile tools + instructions burn ~{effective_context_tokens:,} tokens per turn "
                     f"(threshold {high_total_tokens:,})."
                 ),
-                source_file=bundle.scanned_files[0] if bundle.scanned_files else ".",
+                source_file=budget_source,
                 subject="context-budget",
                 remediation="Use `ctxguard compact --mode progressive` or prune unused MCP servers to cut per-turn overhead by 60-85%.",
             )
         )
-    elif total_context_tokens > warn_total_tokens:
+    elif effective_context_tokens > warn_total_tokens:
         findings.append(
             Finding(
                 rule_id="CG-CTX-001",
@@ -106,10 +124,10 @@ def analyze_bloat(
                 category="context-bloat",
                 title="Elevated static context overhead",
                 message=(
-                    f"Combined tool schemas and instructions consume ~{total_context_tokens:,} tokens per turn "
+                    f"Context profile tools + instructions consume ~{effective_context_tokens:,} tokens per turn "
                     f"(threshold {warn_total_tokens:,})."
                 ),
-                source_file=bundle.scanned_files[0] if bundle.scanned_files else ".",
+                source_file=budget_source,
                 subject="context-budget",
                 remediation="Compact verbose schemas with `ctxguard compact` or enable progressive tool discovery.",
             )

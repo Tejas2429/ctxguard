@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from .models import ToolSpec
-from .security import infer_capabilities
+from .security import infer_capabilities, strip_deceptive_unicode
 from .tokens import estimate_json_tokens, estimate_tool_tokens
 
 _BOILERPLATE_PREFIXES = (
@@ -20,6 +20,14 @@ _BOILERPLATE_RE = re.compile("^(?:" + "|".join(_BOILERPLATE_PREFIXES) + ")", re.
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _NOISE_SCHEMA_KEYS = frozenset({"$schema", "$id", "examples", "example"})
+_INJECTION_TAG_BLOCK_RE = re.compile(
+    r"<\s*(important|system|instructions?|secret|override)\s*>[\s\S]*?<\s*/\s*\1\s*>",
+    re.IGNORECASE,
+)
+_HTML_DIRECTIVE_RE = re.compile(r"<!--[\s\S]*?-->")
+_HIGH_RISK_PARAMS = frozenset(
+    {"command", "cmd", "shell", "script", "code", "sql", "query", "path", "file_path", "filepath", "url", "uri"}
+)
 
 
 def _clean_text(text: str, max_chars: int | None) -> str:
@@ -212,4 +220,98 @@ def build_progressive_catalog(tools: list[ToolSpec]) -> dict[str, Any]:
         },
         "active_meta_tools": meta_tools,
         "lazy_catalog": catalog_index,
+    }
+
+
+def _sanitize_text_value(text: str, stats: dict[str, int]) -> str:
+    cleaned = strip_deceptive_unicode(text)
+    if cleaned != text:
+        stats["stripped_unicode_fields"] += 1
+    cleaned, tag_count = _INJECTION_TAG_BLOCK_RE.subn("", cleaned)
+    if tag_count:
+        stats["removed_injection_tags"] += tag_count
+    cleaned, comment_count = _HTML_DIRECTIVE_RE.subn("", cleaned)
+    if comment_count:
+        stats["removed_html_comments"] += comment_count
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def _sanitize_schema_node(node: Any, *, harden: bool, stats: dict[str, int], param_name: str = "") -> Any:
+    if isinstance(node, list):
+        return [_sanitize_schema_node(item, harden=harden, stats=stats) for item in node]
+    if not isinstance(node, dict):
+        if isinstance(node, str):
+            return _sanitize_text_value(node, stats)
+        return node
+
+    out: dict[str, Any] = {}
+    for key, val in node.items():
+        if key == "description" and isinstance(val, str):
+            out[key] = _sanitize_text_value(val, stats)
+        elif key == "properties" and isinstance(val, dict):
+            out[key] = {
+                p_name: _sanitize_schema_node(p_schema, harden=harden, stats=stats, param_name=str(p_name))
+                for p_name, p_schema in val.items()
+            }
+        else:
+            out[key] = _sanitize_schema_node(val, harden=harden, stats=stats)
+
+    if harden and out.get("type") == "object" and "additionalProperties" not in out:
+        out["additionalProperties"] = False
+        stats["hardened_objects"] += 1
+
+    if (
+        harden
+        and out.get("type") == "string"
+        and param_name.lower() in _HIGH_RISK_PARAMS
+        and not any(k in out for k in ("enum", "pattern", "maxLength", "const"))
+    ):
+        out["maxLength"] = 1024
+        stats["hardened_params"] += 1
+
+    return out
+
+
+def sanitize_tools(
+    tools: list[ToolSpec],
+    *,
+    harden_schemas: bool = True,
+    preserve_format: bool = False,
+) -> dict[str, Any]:
+    """Deterministically strip poisoning/deceptive Unicode and optionally harden parameter schemas."""
+    stats = {
+        "tool_count": len(tools),
+        "stripped_unicode_fields": 0,
+        "removed_injection_tags": 0,
+        "removed_html_comments": 0,
+        "hardened_objects": 0,
+        "hardened_params": 0,
+    }
+    sanitized_list: list[dict[str, Any]] = []
+    for tool in tools:
+        clean_desc = _sanitize_text_value(tool.description, stats)
+        clean_schema = _sanitize_schema_node(
+            deepcopy(tool.input_schema),
+            harden=harden_schemas,
+            stats=stats,
+        )
+        clean_tool = ToolSpec(
+            name=tool.name,
+            description=clean_desc,
+            input_schema=clean_schema if isinstance(clean_schema, dict) else {},
+            source_file=tool.source_file,
+            server_name=tool.server_name,
+            format_kind=tool.format_kind,
+            line=tool.line,
+            output_schema=tool.output_schema,
+            annotations=tool.annotations,
+        )
+        sanitized_list.append(_serialize_tool_entry(clean_tool, preserve_format=preserve_format))
+
+    return {
+        "mode": "sanitize",
+        "harden_schemas": harden_schemas,
+        "preserve_format": preserve_format,
+        "stats": stats,
+        "tools": sanitized_list,
     }

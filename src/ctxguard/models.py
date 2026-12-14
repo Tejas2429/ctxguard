@@ -59,6 +59,8 @@ class ToolSpec:
     server_name: str | None = None
     format_kind: str = "mcp"
     line: int = 1
+    output_schema: dict[str, Any] = field(default_factory=dict)
+    annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,7 @@ class AuditReport:
     findings: list[Finding]
     parse_errors: list[str] = field(default_factory=list)
     suppressed_count: int = 0
+    file_tokens: dict[str, int] = field(default_factory=dict)
 
     @property
     def max_severity(self) -> Severity | None:

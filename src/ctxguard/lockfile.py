@@ -60,15 +60,20 @@ def _server_pin(server: ServerSpec) -> dict[str, Any]:
 def _tool_pin(tool: ToolSpec) -> dict[str, Any]:
     desc_hash = hashlib.sha256(tool.description.encode("utf-8")).hexdigest()
     schema_hash = _canonical_hash(tool.input_schema)
-    combined = _canonical_hash(
-        {
-            "name": tool.name,
-            "server": tool.server_name,
-            "description_sha256": desc_hash,
-            "schema_sha256": schema_hash,
-        }
-    )
-    return {
+    out_hash = _canonical_hash(tool.output_schema) if tool.output_schema else None
+    ann_hash = _canonical_hash(tool.annotations) if tool.annotations else None
+    combined_payload: dict[str, Any] = {
+        "name": tool.name,
+        "server": tool.server_name,
+        "description_sha256": desc_hash,
+        "schema_sha256": schema_hash,
+    }
+    if out_hash:
+        combined_payload["output_schema_sha256"] = out_hash
+    if ann_hash:
+        combined_payload["annotations_sha256"] = ann_hash
+    combined = _canonical_hash(combined_payload)
+    pin: dict[str, Any] = {
         "name": tool.name,
         "server": tool.server_name,
         "source_file": tool.source_file,
@@ -76,6 +81,11 @@ def _tool_pin(tool: ToolSpec) -> dict[str, Any]:
         "schema_sha256": schema_hash,
         "sha256": combined,
     }
+    if out_hash:
+        pin["output_schema_sha256"] = out_hash
+    if ann_hash:
+        pin["annotations_sha256"] = ann_hash
+    return pin
 
 
 def _instruction_pin(instr: InstructionSpec) -> dict[str, Any]:
@@ -241,12 +251,18 @@ def verify_lockfile(bundle: ParsedBundle, lock_path: str | Path) -> list[Finding
         old_pin = pinned_tools[key]
         desc_changed = old_pin.get("description_sha256") != cur_pin["description_sha256"]
         schema_changed = old_pin.get("schema_sha256") != cur_pin["schema_sha256"]
-        if desc_changed or schema_changed:
+        out_changed = old_pin.get("output_schema_sha256") != cur_pin.get("output_schema_sha256")
+        ann_changed = old_pin.get("annotations_sha256") != cur_pin.get("annotations_sha256")
+        if desc_changed or schema_changed or out_changed or ann_changed:
             changed_parts = []
             if desc_changed:
                 changed_parts.append("description")
             if schema_changed:
                 changed_parts.append("inputSchema")
+            if out_changed:
+                changed_parts.append("outputSchema")
+            if ann_changed:
+                changed_parts.append("annotations")
             findings.append(
                 Finding(
                     rule_id="CG-LOCK-004",
